@@ -13,7 +13,7 @@ export const LIMITS = {
   /** Longest SQL setup script and check query, in characters. */
   setupChars: 200_000,
   checkChars: 10_000,
-  /** Printed text kept per case, in characters. */
+  /** Printed text kept per case, or per script, in characters. */
   stdoutChars: 4_000,
   /** Most rows a SQL statement may return. */
   rows: 500,
@@ -28,6 +28,12 @@ export const LIMITS = {
   pythonMemoryMb: 256,
   /** Memory a whole sandbox process may use, JavaScript included, in MB (Linux only). */
   sandboxMemoryMb: 1024,
+  /**
+   * Stack a sandbox's JavaScript and WebAssembly may use, in MB (Linux only). Python 3.14 can't
+   * see it, so deep C recursion (freeing a long linked list, a recursive __str__) runs until it
+   * overflows.
+   */
+  sandboxStackMb: 60,
   /** How long a sandbox may take to load Pyodide before it is killed and replaced, in seconds. */
   startSeconds: 30,
   /** How long a run waits for a free sandbox before the service answers busy, in seconds. */

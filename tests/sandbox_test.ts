@@ -14,6 +14,13 @@ function python(code: string, args: unknown[][], extra: Record<string, unknown> 
   return runOnce({ language: "python", code, entry: "solve", cases, ...extra });
 }
 
+function script(code: string, extra: Record<string, unknown> = {}) {
+  return runOnce({ language: "python", code, ...extra });
+}
+
+/** Only Linux gives sandboxes the bigger stack (see sandbox.ts). */
+const linux = Deno.build.os === "linux";
+
 function sql(
   code: string,
   datasets: Record<string, string>[],
@@ -77,8 +84,7 @@ Deno.test("python: each case reports its output, prints and errors", async () =>
     .results as CaseResult[];
   assertEquals(sum.output, [3, "three", null]);
   assertEquals(printed.stdout, "hello\n");
-  assert(flood.stdout.length < 4_100);
-  assertStringIncludes(flood.stdout, "[output cut off]");
+  assertEquals(flood.stdout, "x".repeat(4_000) + "\n[output cut off]");
   assertEquals(raised.error, "ZeroDivisionError: division by zero (line 18)");
   assertEquals(raised.output, null);
   assertEquals(broken.error, "Broken (line 20)");
@@ -95,7 +101,7 @@ Deno.test("python: memory runs out inside the case, not the sandbox", async () =
   assertEquals(response.status, "ok");
   const [memory, input, jsMemory] = response.results as CaseResult[];
   assertEquals(memory.error, "MemoryError (line 30)");
-  assertStringIncludes(input.error!, "EOFError");
+  assertStringIncludes(input.error!, "EOFError: input() is not available here");
   if (jsMemory) assertStringIncludes(jsMemory.error!, "RangeError");
 });
 
@@ -147,6 +153,138 @@ Deno.test("python: a sandbox that breaks the protocol is reported as crashed", a
   );
   assertEquals(forged.status, "crashed");
   assertStringIncludes(forged.error!, "out of order");
+
+  const output = await say('console.log(JSON.stringify({ type: "output", text: "x" }))');
+  assertEquals(output.status, "crashed");
+  assertStringIncludes(output.error!, "unexpected output message");
+});
+
+Deno.test("python script: runs top to bottom and returns what it printed", async () => {
+  const code = `import sys
+print("one")
+print("two", file=sys.stderr)
+if __name__ == "__main__":
+    print("main")
+`;
+  const response = await script(code);
+  assertEquals(response.status, "ok");
+  assertEquals(response.error, null);
+  assertEquals(response.results, []);
+  assertEquals(response.stdout, "one\ntwo\nmain\n");
+
+  const exited = await script("import sys\nprint('bye')\nsys.exit(0)\nprint('never')\n");
+  assertEquals(exited.status, "ok");
+  assertEquals(exited.stdout, "bye\n");
+
+  const tested = await script(`import unittest
+class Add(unittest.TestCase):
+    def test_add(self):
+        self.assertEqual(1 + 1, 2)
+unittest.main()
+`);
+  assertEquals(tested.status, "ok");
+  assertStringIncludes(tested.stdout!, "Ran 1 test");
+});
+
+Deno.test("python script: an error names its line and keeps what printed before it", async () => {
+  const raised = await script("print('before')\nx = 1 / 0\nprint('after')\n");
+  assertEquals(raised.status, "error");
+  assertEquals(raised.error, "ZeroDivisionError: division by zero (line 2)");
+  assertEquals(raised.stdout, "before\n");
+
+  const syntax = await script("print('x'\n");
+  assertEquals(syntax.status, "error");
+  assertStringIncludes(syntax.error!, "SyntaxError");
+  assertEquals(syntax.stdout, "");
+
+  const input = await script("name = input('Name? ')\n");
+  assertEquals(
+    input.error,
+    "EOFError: input() is not available here: write the values into the code instead (line 1)",
+  );
+  assertEquals(input.stdout, "Name? ");
+  for (const read of ["sys.stdin.read()", "sys.stdin.buffer.readline()", "next(iter(sys.stdin))"]) {
+    const response = await script(`import sys\n${read}\n`);
+    assertStringIncludes(response.error!, "EOFError: input() is not available here", read);
+  }
+  assertStringIncludes((await script("open(0).read()\n")).error!, "OSError");
+});
+
+Deno.test("python script: a run past its time limit keeps what it printed", async () => {
+  const stuck = await script("print('start')\nwhile True:\n    pass\n", { time_limit_seconds: 1 });
+  assertEquals(stuck.status, "timeout");
+  assertEquals(stuck.stdout, "start\n");
+
+  const flood = await script("while True:\n    print('x' * 100)\n", { time_limit_seconds: 1 });
+  assertEquals(flood.status, "timeout");
+  assert(flood.stdout!.length < 4_100);
+  assertStringIncludes(flood.stdout!, "[output cut off]");
+
+  const empty = await script("while True:\n    print(end='')\n", { time_limit_seconds: 1 });
+  assertEquals(empty.status, "timeout");
+  assertEquals(empty.stdout, "");
+});
+
+Deno.test("python: endless recursion is a RecursionError on its line", async () => {
+  const response = await script("def f():\n    return f()\nf()\n");
+  assertEquals(response.status, "error");
+  assertEquals(response.error, "RecursionError: maximum recursion depth exceeded (line 2)");
+});
+
+Deno.test({
+  name: "python: deep recursion through C code and long chains stay within the stack",
+  ignore: !linux,
+  fn: async () => {
+    const str = await script(
+      'class A:\n    def __str__(self):\n        return f"{self}"\nprint(A())\n',
+    );
+    assertEquals(str.error, "RecursionError: maximum recursion depth exceeded (line 3)");
+
+    const chain = await script(`class Node:
+    def __init__(self, nxt):
+        self.next = nxt
+head = None
+for _ in range(100_000):
+    head = Node(head)
+del head
+print("freed")
+`);
+    assertEquals(chain.status, "ok");
+    assertEquals(chain.stdout, "freed\n");
+
+    const deep = await script(`import sys
+sys.setrecursionlimit(10**6)
+def f(n):
+    if n == 0:
+        raise ValueError("bottom")
+    return f(n - 1)
+f(100_000)
+`);
+    assertEquals(deep.error, "ValueError: bottom (line 5)");
+  },
+});
+
+Deno.test({
+  name: "python: the bigger stack takes none of the memory Python may use",
+  ignore: !linux,
+  fn: async () => {
+    const memory = await script("print(len(bytearray(200 * 1024 * 1024)))\n");
+    assertEquals(memory.stdout, `${200 * 1024 * 1024}\n`);
+  },
+});
+
+Deno.test("python: code deeper than the stack is a run error that says so", async () => {
+  const code = `import sys
+sys.setrecursionlimit(10**7)
+print("going down")
+def f():
+    return f()
+f()
+`;
+  const response = await script(code);
+  assertEquals(response.status, "error");
+  assertStringIncludes(response.error!, "RecursionError: the code nested or recursed deeper");
+  assertEquals(response.stdout, "going down\n");
 });
 
 Deno.test("sql: a script runs statement by statement, then the check", async () => {

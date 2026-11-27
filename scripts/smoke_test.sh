@@ -41,6 +41,9 @@ check "python errors name their line" 'ZeroDivisionError: division by zero (line
 check "python has no network" 'NotCapable' \
   "$(run '{"language":"python","code":"from pyodide.code import run_js\ndef f():\n    return run_js(\"Deno.listen({ port: 0 })\")\n","entry":"f","cases":[{"id":"t1","args":[]}]}')"
 
+check "python scripts return what they printed" '"stdout":"hi\n"' \
+  "$(run '{"language":"python","code":"print(\"hi\")\n"}')"
+
 check "python memory is capped" 'MemoryError' \
   "$(run '{"language":"python","code":"def f():\n    return len(bytearray(600 * 1024 * 1024))\n","entry":"f","cases":[{"id":"t1","args":[]}]}')"
 
