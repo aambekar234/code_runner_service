@@ -22,30 +22,39 @@ const WORKER = fromFileUrl(new URL("./inside/worker.ts", import.meta.url));
 const HARNESS = fromFileUrl(new URL("./inside/harness.py", import.meta.url));
 const NODE_MODULES = fromFileUrl(new URL("../node_modules", import.meta.url));
 const WASM_PAGES_PER_MB = 16;
+const MB = 1024 * 1024;
 
 /**
  * Every Deno permission off, except reading Pyodide's files and the harness. `--no-remote` and
  * `--cached-only` matter too: Deno otherwise lets code import modules from the web.
  */
-const DENO_ARGS = [
-  "run",
-  "--no-prompt",
-  "--no-remote",
-  "--cached-only",
-  `--allow-read=${NODE_MODULES},${HARNESS}`,
-  `--v8-flags=--wasm-max-mem-pages=${LIMITS.pythonMemoryMb * WASM_PAGES_PER_MB}`,
-  WORKER,
-];
+function denoArgs(v8Flags: string[]): string[] {
+  const wasmPages = `--wasm-max-mem-pages=${LIMITS.pythonMemoryMb * WASM_PAGES_PER_MB}`;
+  return [
+    "run",
+    "--no-prompt",
+    "--no-remote",
+    "--cached-only",
+    `--allow-read=${NODE_MODULES},${HARNESS}`,
+    `--v8-flags=${[wasmPages, ...v8Flags].join(",")}`,
+    WORKER,
+  ];
+}
 
 /**
- * On Linux, prlimit caps the whole process's memory, JavaScript included. Other systems have no
- * prlimit, so sandboxes there (a developer's Mac) run with only Python's memory capped.
+ * On Linux, prlimit caps the whole process's memory, JavaScript included, and lifts its stack
+ * limit so V8's bigger stack fits; V8's flag is then what caps the stack. Unlimited, not a set
+ * size: glibc would give every thread a stack that size, all counted in `--data`. Other systems
+ * have no prlimit, so sandboxes there (a developer's Mac) run with only Python's memory capped, on
+ * the default stack.
  */
 function sandboxCommand(): Deno.Command {
   const io = { clearEnv: true, stdin: "piped", stdout: "piped", stderr: "piped" } as const;
-  if (Deno.build.os !== "linux") return new Deno.Command("deno", { args: DENO_ARGS, ...io });
-  const memory = `--data=${LIMITS.sandboxMemoryMb * 1024 * 1024}`;
-  return new Deno.Command("prlimit", { args: [memory, Deno.execPath(), ...DENO_ARGS], ...io });
+  if (Deno.build.os !== "linux") return new Deno.Command("deno", { args: denoArgs([]), ...io });
+  const limits = [`--data=${LIMITS.sandboxMemoryMb * MB}`, "--stack=unlimited"];
+  const stackKb = LIMITS.sandboxStackMb * 1024;
+  const deno = [Deno.execPath(), ...denoArgs([`--stack-size=${stackKb}`])];
+  return new Deno.Command("prlimit", { args: [...limits, ...deno], ...io });
 }
 
 export class Sandbox {
@@ -85,8 +94,10 @@ export class Sandbox {
     const start = performance.now();
     const results: (CaseResult | DatasetResult)[] = [];
     const python = request.language === "python";
+    const script = python && !request.cases;
     const resultSchema: z.ZodType<CaseResult | DatasetResult> = python ? CaseResult : DatasetResult;
-    const ids = (python ? request.cases : request.datasets).map((item) => item.id);
+    const ids = (python ? request.cases ?? [] : request.datasets).map((item) => item.id);
+    let stdout = "";
     let done: Extract<SandboxMessage, { type: "done" }> | undefined;
     let problem: string | undefined;
     let timedOut = false;
@@ -106,6 +117,8 @@ export class Sandbox {
             throw new Error("the sandbox sent results out of order");
           }
           results.push(result);
+        } else if (message.type === "output" && script) {
+          stdout += message.text;
         } else if (message.type === "done") {
           if (message.status === "ok" && results.length !== ids.length) {
             throw new Error("the sandbox finished without every result");
@@ -123,13 +136,16 @@ export class Sandbox {
     }
 
     const duration_seconds = Math.round(performance.now() - start) / 1000;
-    if (done) return { status: done.status, error: done.error, results, duration_seconds };
+    const printed = script ? { stdout } : {};
+    if (done) {
+      return { status: done.status, error: done.error, results, ...printed, duration_seconds };
+    }
     if (timedOut) {
       const error = `the run took longer than ${request.time_limit_seconds} seconds`;
-      return { status: "timeout", error, results, duration_seconds };
+      return { status: "timeout", error, results, ...printed, duration_seconds };
     }
     const error = problem ?? "the sandbox stopped before it finished";
-    return { status: "crashed", error, results, duration_seconds };
+    return { status: "crashed", error, results, ...printed, duration_seconds };
   }
 
   /** Kills the process and releases its output; resolves with how it exited. */
@@ -182,9 +198,13 @@ function jobFor(request: RunRequest): object {
     rows: LIMITS.rows,
     result_bytes: LIMITS.resultBytes,
   };
-  return request.language === "python"
-    ? { language: "python", code: request.code, entry: request.entry, cases: request.cases, limits }
-    : { language: "sql", code: request.code, datasets: request.datasets, limits };
+  if (request.language === "sql") {
+    return { language: "sql", code: request.code, datasets: request.datasets, limits };
+  }
+  const { code, entry, cases } = request;
+  return cases
+    ? { language: "python", code, entry, cases, limits }
+    : { language: "python", code, limits };
 }
 
 /** Passes bytes through until more than `max` have gone by, then fails the stream. */

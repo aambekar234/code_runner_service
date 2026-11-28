@@ -31,16 +31,20 @@ const Args = z.array(z.json()).refine(
   "integers must be within ±(2^53 - 1); send bigger ones as strings",
 );
 
+/** With `entry` and `cases`, the cases call the function; with neither, the code is a script. */
 export const PythonRequest = z.object({
   language: z.literal("python"),
   code: Code,
-  /** The function the cases call. */
-  entry: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "must be a Python function name"),
+  entry: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, "must be a Python function name")
+    .optional(),
   cases: z.array(z.object({ id: Id, args: Args }))
-    .min(1).max(LIMITS.cases).refine(uniqueIds, "case ids must be unique"),
+    .min(1).max(LIMITS.cases).refine(uniqueIds, "case ids must be unique").optional(),
   time_limit_seconds: TimeLimit,
   label: Label,
-});
+}).refine(
+  (request) => (request.entry === undefined) === (request.cases === undefined),
+  "entry and cases go together; leave both out to run the code as a script",
+);
 
 export const SqlRequest = z.object({
   language: z.literal("sql"),
@@ -82,10 +86,11 @@ export const DatasetResult = z.object({
   duration_seconds: z.number(),
 });
 
-/** The lines a sandbox writes, one JSON object each: ready, then results, then done. */
+/** The lines a sandbox writes, one JSON object each: ready, then results or output, then done. */
 export const SandboxMessage = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ready") }),
   z.object({ type: z.literal("result"), result: z.unknown() }),
+  z.object({ type: z.literal("output"), text: z.string() }),
   z.object({
     type: z.literal("done"),
     status: z.enum(["ok", "error"]),
@@ -100,14 +105,18 @@ export type SandboxMessage = z.infer<typeof SandboxMessage>;
 
 export interface RunResponse {
   /**
-   * ok: the code loaded and every case or dataset ran (each may hold its own error).
-   * error: the code could not run at all, such as a syntax error.
-   * timeout: the time limit ran out; results holds what finished before it.
+   * ok: the code loaded and every case or dataset ran (each may hold its own error); a script ran
+   * to its end.
+   * error: the code could not run at all, such as a syntax error; a script raised; or the code went
+   * deeper than the sandbox's stack, which ends the run with results and stdout as far as they got.
+   * timeout: the time limit ran out; results and stdout hold what came before it.
    * crashed: the sandbox died or broke the protocol, such as by sending too much.
    */
   status: "ok" | "error" | "timeout" | "crashed";
   error: string | null;
-  /** Case results for Python, dataset results for SQL, in the order they ran. */
+  /** Case results for Python, dataset results for SQL, in the order they ran; none for a script. */
   results: (CaseResult | DatasetResult)[];
+  /** What a script printed, stderr included, up to the limit; only on scripts. */
+  stdout?: string;
   duration_seconds: number;
 }

@@ -1,8 +1,10 @@
-"""Runs one job inside the sandbox and reports each result through `emit`, as a JSON string.
+"""Runs one job inside the sandbox: `run` reports each result through `emit_result` and what a
+script prints through `emit_output`, both as they happen, then returns the outcome as JSON.
 
 `run_python` loads the solution once and calls its function per case, so module-level state
-carries over between the cases of one run. `run_sql` runs the script on a fresh database per
-dataset. Both return the job's outcome as a JSON string. Nothing here judges.
+carries over between the cases of one run. `run_python_script` runs the file top to bottom.
+`run_sql` runs the script on a fresh database per dataset. There is no input to read. Nothing here
+judges.
 """
 
 import contextlib
@@ -10,17 +12,46 @@ import io
 import json
 import re
 import sqlite3
+import sys
 import time
 import traceback
+import types
 
 SOLUTION_FILE = "solution.py"
 # JSON numbers reach JavaScript as doubles, which hold integers exactly only up to here.
 MAX_SAFE_INT = 2**53 - 1
 COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+CUT_NOTE = "\n[output cut off]"
+NO_INPUT = "input() is not available here: write the values into the code instead"
 
 
-def run_python(job_json, emit):
+def run(job_json, emit_result, emit_output):
     job = json.loads(job_json)
+    if job["language"] == "sql":
+        return run_sql(job, emit_result)
+    if "cases" in job:
+        return run_python(job, emit_result)
+    return run_python_script(job, emit_output)
+
+
+def run_python_script(job, emit_output):
+    printed = CappedText(job["limits"]["stdout_chars"], emit_output)
+    # The file is the __main__ module, as when Python runs it, so unittest and pickle find it.
+    main = types.ModuleType("__main__")
+    main.__file__ = SOLUTION_FILE
+    sys.modules["__main__"] = main
+    try:
+        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            exec(compile(job["code"], SOLUTION_FILE, "exec"), main.__dict__)
+    except SystemExit as error:
+        if error.code not in (None, 0):
+            return outcome("error", describe(error))
+    except BaseException as error:
+        return outcome("error", describe(error))
+    return outcome("ok")
+
+
+def run_python(job, emit):
     namespace = {"__name__": "solution"}
     try:
         exec(compile(job["code"], SOLUTION_FILE, "exec"), namespace)
@@ -36,7 +67,8 @@ def run_python(job_json, emit):
 
 
 def run_case(function, case, limits):
-    printed = CappedText(limits["stdout_chars"])
+    parts = []
+    printed = CappedText(limits["stdout_chars"], parts.append)
     output, error = None, None
     start = time.perf_counter()
     try:
@@ -51,13 +83,12 @@ def run_case(function, case, limits):
         "id": case["id"],
         "output": None if error else output,
         "error": error,
-        "stdout": printed.text(),
+        "stdout": "".join(parts),
         "duration_seconds": round(duration, 6),
     }
 
 
-def run_sql(job_json, emit):
-    job = json.loads(job_json)
+def run_sql(job, emit):
     statements = split_statements(job["code"])
     if not statements:
         return outcome("error", "the code holds no SQL statements")
@@ -164,11 +195,14 @@ def describe(error):
     except Exception:  # a solution's own exception class can break its __str__
         message = ""
     text = f"{type(error).__name__}: {message}" if message else type(error).__name__
-    frames = traceback.extract_tb(error.__traceback__)
-    lines = [frame.lineno for frame in frames if frame.filename == SOLUTION_FILE]
+    # walk_tb, not extract_tb, which reads source lines per frame: seconds at 100k frames.
+    line = None
+    for frame, number in traceback.walk_tb(error.__traceback__):
+        if frame.f_code.co_filename == SOLUTION_FILE:
+            line = number
     if isinstance(error, SyntaxError) and error.filename == SOLUTION_FILE:
-        lines.append(error.lineno)
-    return f"{text} (line {lines[-1]})" if lines else text
+        line = error.lineno
+    return f"{text} (line {line})" if line else text
 
 
 def outcome(status, error=None):
@@ -176,24 +210,35 @@ def outcome(status, error=None):
 
 
 class CappedText(io.TextIOBase):
-    """Printed text, kept up to a limit."""
+    """Printed text, handed to `keep` piece by piece up to a limit, then a note that it was cut."""
 
-    def __init__(self, limit):
+    def __init__(self, limit, keep):
         self.limit = limit
-        self.parts = []
+        self.keep = keep
         self.size = 0
         self.cut = False
 
     def write(self, text):
         if not isinstance(text, str):
             raise TypeError(f"write() argument must be str, not {type(text).__name__}")
-        room = self.limit - self.size
-        if len(text) > room:
+        kept = text[: max(self.limit - self.size, 0)]
+        if kept:
+            self.keep(kept)
+            self.size += len(kept)
+        if len(kept) < len(text) and not self.cut:
             self.cut = True
-        kept = text[: max(room, 0)]
-        self.parts.append(kept)
-        self.size += len(kept)
+            self.keep(CUT_NOTE)
         return len(text)
 
-    def text(self):
-        return "".join(self.parts) + ("\n[output cut off]" if self.cut else "")
+
+class NoInput(io.RawIOBase):
+    """Standard input with nothing behind it: every read says so."""
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        raise EOFError(NO_INPUT)
+
+
+sys.stdin = io.TextIOWrapper(io.BufferedReader(NoInput()))

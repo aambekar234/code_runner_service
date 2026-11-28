@@ -1,4 +1,4 @@
-import { assertEquals, assertStringIncludes } from "@std/assert";
+import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import type { RunRequest, RunResponse } from "../src/contract.ts";
 import { createHandler, type Runner } from "../src/server.ts";
 
@@ -58,6 +58,16 @@ Deno.test("a body that is not JSON, or breaks the contract, is a 400", async () 
   const invalid = await handle(post({ ...PYTHON, entry: "not a name" }));
   assertEquals(invalid.status, 400);
   assertStringIncludes((await invalid.json()).error, "entry");
+  const unpaired = await handle(post({ ...PYTHON, cases: undefined }));
+  assertEquals(unpaired.status, 400);
+  assertStringIncludes((await unpaired.json()).error, "entry and cases go together");
+});
+
+Deno.test("python with neither entry nor cases reaches the runner as a script", async () => {
+  const { runner, received } = fakeRunner();
+  const { language, code } = PYTHON;
+  assertEquals((await createHandler(runner, [TOKEN])(post({ language, code }))).status, 200);
+  assert(received[0].language === "python" && received[0].cases === undefined);
 });
 
 Deno.test("an integer too big for JSON numbers is a 400, not a changed input", async () => {
