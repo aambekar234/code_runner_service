@@ -197,13 +197,16 @@ function jobFor(request: RunRequest): object {
     stdout_chars: LIMITS.stdoutChars,
     rows: LIMITS.rows,
     result_bytes: LIMITS.resultBytes,
+    depth: LIMITS.depth,
+    // Only Linux gives the sandbox the stack for it (see sandboxCommand).
+    recursion: Deno.build.os === "linux" ? LIMITS.recursionLimit : null,
   };
   if (request.language === "sql") {
     return { language: "sql", code: request.code, datasets: request.datasets, limits };
   }
-  const { code, entry, cases } = request;
+  const { code, entry, cases, types, report_args } = request;
   return cases
-    ? { language: "python", code, entry, cases, limits }
+    ? { language: "python", code, entry, cases, types, report_args, limits }
     : { language: "python", code, limits };
 }
 

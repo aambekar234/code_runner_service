@@ -78,6 +78,83 @@ Deno.test("an integer too big for JSON numbers is a 400, not a changed input", a
   assertStringIncludes((await response.json()).error, "as strings");
 });
 
+Deno.test("class methods, design calls, value types and report_args reach the runner", async () => {
+  const { runner, received } = fakeRunner();
+  const handle = createHandler(runner, [TOKEN]);
+  const tree = {
+    ...PYTHON,
+    entry: "Solution.maxDepth",
+    cases: [{ id: "t1", args: [[3, 9, null]] }],
+    types: { args: ["binary_tree"], output: "json" },
+    report_args: [0],
+  };
+  const design = { ...PYTHON, entry: "MinStack", cases: [{ id: "t1", calls: [["push", [1]]] }] };
+  assertEquals((await handle(post(tree))).status, 200);
+  assertEquals((await handle(post(design))).status, 200);
+  assertEquals(received[0], { ...tree, time_limit_seconds: 2 } as RunRequest);
+  assert(received[1].language === "python");
+  assertEquals(received[1].cases, [{ id: "t1", calls: [["push", [1]]] }]);
+});
+
+Deno.test("keys a case doesn't know are dropped, as before", async () => {
+  const { runner, received } = fakeRunner();
+  const body = { ...PYTHON, cases: [{ id: "t1", args: [], expected: 1 }] };
+  assertEquals((await createHandler(runner, [TOKEN])(post(body))).status, 200);
+  assert(received[0].language === "python");
+  assertEquals(received[0].cases, [{ id: "t1", args: [] }]);
+});
+
+Deno.test("requests that mix up the question types are a 400 that says why", async () => {
+  const handle = createHandler(fakeRunner().runner, [TOKEN]);
+  const args = (...items: unknown[][]) => items.map((a, i) => ({ id: `t${i + 1}`, args: a }));
+  const calls = [{ id: "t1", calls: [["push", [1]]] }];
+  const tree = (...values: unknown[]) => ({
+    cases: args([values]),
+    types: { args: ["binary_tree"] },
+  });
+  const bad: [Record<string, unknown>, string][] = [
+    [{ entry: "C", cases: [...args([]), { id: "t2", calls: [["f", []]] }] }, "all have calls"],
+    [{ entry: "C.m", cases: calls }, "name a class"],
+    [{ entry: "C", cases: calls, report_args: [0] }, "go with args"],
+    [{ cases: [{ id: "t1", args: [], calls: [["f", []]] }] }, "needs either args, or calls"],
+    [{ cases: [{ id: "t1" }] }, "needs either args, or calls"],
+    [{ cases: [{ id: "t1", args: [], init: [] }] }, "init goes with calls"],
+    [{ cases: [{ id: "t1", args: 5 }] }, "cases[0].args"],
+    [{ entry: "C", cases: [{ id: "t1", calls: [["not a name", []]] }] }, "must be a method name"],
+    [{ entry: "C", cases: [{ id: "t1", calls: [{ method: "f" }] }] }, "cases[0].calls[0]"],
+    [{ entry: "C", cases: [{ id: "t1", calls: Array(1_001).fill(["f", []]) }] }, "cases[0].calls"],
+    [{ cases: args([1]), types: { args: ["json", "json"] } }, "has 1 args, but types.args has 2"],
+    [{ cases: args([1]), types: { args: ["graph"] } }, "types.args[0]"],
+    [{ cases: args([5]), types: { args: ["linked_list"] } }, "must be an array to make"],
+    [{ cases: args([[1]]), types: { args: ["linked_lists"] } }, "must be an array of arrays"],
+    [{ cases: args([Array(100_001).fill(1)]), types: { args: ["linked_list"] } }, "100000 values"],
+    [tree(null, 1), "is not a level-order tree"],
+    [tree(1, null, null, 2), "is not a level-order tree"],
+    [tree(1, null, null, null, 2), "is not a level-order tree"],
+    [{ cases: args([1], []), report_args: [0] }, "case t2: report_args"],
+    [{ cases: args([[1]]), report_args: [0, 0] }, "must not repeat"],
+    [{ entry: undefined, cases: undefined, types: { output: "binary_tree" } }, "need cases"],
+  ];
+  for (const [change, reason] of bad) {
+    const response = await handle(post({ ...PYTHON, ...change }));
+    assertEquals(response.status, 400, JSON.stringify(change).slice(0, 200));
+    assertStringIncludes((await response.json()).error, reason);
+  }
+  // Trees LeetCode writes, trailing nulls and all, are fine.
+  const fine = [[], [null], [1, null, 2], [1, 2, null], [1, null, null, null], [
+    5,
+    4,
+    8,
+    11,
+    null,
+    13,
+    4,
+  ]];
+  for (const values of fine) {
+    assertEquals((await handle(post({ ...PYTHON, ...tree(...values) }))).status, 200);
+  }
+});
+
 Deno.test("a busy runner is a 503 with Retry-After", async () => {
   const response = await createHandler(fakeRunner(null).runner, [TOKEN])(post(PYTHON));
   assertEquals(response.status, 503);

@@ -10,6 +10,21 @@ export const LIMITS = {
   /** Most Python test cases, or SQL datasets, in one run. */
   cases: MAX_CASES,
   datasets: MAX_DATASETS,
+  /** Most method calls in one case of a design problem. */
+  calls: 1_000,
+  /** Most values in one tree or linked list argument, or in all of a list of them. */
+  nodes: 100_000,
+  /**
+   * Deepest that lists and dicts may nest in what Python returns: the runner checks every result
+   * on its own stack, which runs out from about 1,200 levels.
+   */
+  depth: 500,
+  /**
+   * Python's recursion limit when cases run, so recursive answers reach the bottom of a deep tree
+   * or a long list (Linux only, whose bigger stack holds it; elsewhere and in scripts Python's
+   * default stays).
+   */
+  recursionLimit: 20_000,
   /** Longest SQL setup script and check query, in characters. */
   setupChars: 200_000,
   checkChars: 10_000,
